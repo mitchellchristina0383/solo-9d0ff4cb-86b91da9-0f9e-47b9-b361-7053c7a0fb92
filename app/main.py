@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Optional
 
 import asyncio
 import psycopg
@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from .calibers import Caliber, next_caliber
 from .db import init_db
 from .pool import TwoConnectionPool
+from .recovery import FAIL_STAGES, run_recovery_drill
 from .service import run_report
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -68,6 +69,7 @@ async def lifespan(app: FastAPI):
     state["admin"] = admin
     state["pool"] = pool
     state["caliber_lock"] = asyncio.Lock()
+    state["drill_lock"] = asyncio.Lock()
     state["caliber"] = await _load_current_caliber(admin)
     logger.info("startup complete, current caliber: %s", state["caliber"])
     yield
@@ -205,3 +207,125 @@ async def pool_status():
     proving each physical connection holds at most one prepared statement.
     """
     return await state["pool"].astatus()
+
+
+class DrillBackupOut(BaseModel):
+    snapshot_id: Optional[str]
+    snapshot_released: bool
+    streamed_chunk_bytes: int
+    elapsed_ms: Optional[int]
+    tables: Optional[dict]
+    backup_dir: str
+
+
+class DrillDifference(BaseModel):
+    field: str
+    snapshot: Any
+    temp_db: Any
+
+
+class DrillSiteCheck(BaseModel):
+    site_code: str
+    passed: bool
+    snapshot: Optional[dict]
+    temp_db: Optional[dict]
+    differences: list[DrillDifference]
+
+
+class DrillCaliberCheck(BaseModel):
+    passed: bool
+    snapshot: dict
+    temp_db: Optional[dict]
+    differences: list[DrillDifference]
+
+
+class DrillChecks(BaseModel):
+    sites_ok: bool
+    site_checks: list[DrillSiteCheck]
+    caliber_ok: bool
+    caliber_check: DrillCaliberCheck
+
+
+class DrillCleanup(BaseModel):
+    temp_database_dropped: bool
+    temp_files_removed: bool
+    errors: list[str]
+
+
+class DrillOut(BaseModel):
+    drill_id: str
+    passed: bool
+    stage: Optional[str]
+    error: Optional[str]
+    temp_database: str
+    backup: Optional[DrillBackupOut]
+    restored_rows: Optional[dict]
+    tamper: Optional[dict] = None
+    baseline: Optional[dict] = None
+    checks: Optional[DrillChecks]
+    cleanup: DrillCleanup
+    elapsed_ms: Optional[int]
+
+
+@app.post("/drills/recovery", response_model=DrillOut, tags=["恢复演练"])
+async def recovery_drill(
+    fail_stage: Optional[str] = Query(
+        default=None,
+        description="自测用故障注入：snapshot_backup（备份阶段）或 temp_restore（还原阶段）",
+    ),
+    tamper_temp: bool = Query(
+        default=False,
+        description="自测用：还原后篡改临时库，验证核对能指出站点/口径差异及两边的值",
+    ),
+    backup_delay_ms: int = Query(
+        default=0, ge=0, le=30000,
+        description="自测用：快照已取、COPY 开始前挂起的毫秒数，便于在备份期间发布口径",
+    ),
+):
+    """换库前的备份恢复演练。
+
+    1. 在原库**同一个只读快照**上取核对基准并把 ``waybills``、
+       ``report_calibers`` 流式备份到临时文件（分块 COPY，可处理大于应用
+       内存的运单表），读完即释放快照；
+    2. 新建临时 PostgreSQL 库并实际还原两张表；
+    3. 逐站点核对件数与总重量，再核对最新口径的版本与指标，差异会给出
+       站点/口径以及原快照值和临时库值；
+    4. 无论成功失败都清理临时库与临时文件。
+
+    演练走独立连接，不占用两条日报连接；原库仍可照常发布口径、接单。
+    """
+    if fail_stage is not None and fail_stage not in FAIL_STAGES:
+        raise HTTPException(422, f"fail_stage 必须是 {FAIL_STAGES} 之一")
+    lock: asyncio.Lock = state["drill_lock"]
+    if lock.locked():
+        raise HTTPException(409, "已有恢复演练在执行，请等待其结束")
+    async with lock:
+        return await run_recovery_drill(
+            DATABASE_URL,
+            fail_stage=fail_stage,
+            tamper_temp=tamper_temp,
+            backup_delay_ms=backup_delay_ms,
+        )
+
+
+@app.post("/debug/waybills/bulk", tags=["调试"])
+async def bulk_waybills(count: int = Query(..., ge=1, le=1_000_000)):
+    """自测辅助：服务端批量灌入 ``count`` 条运单（不经过应用内存）。
+
+    用于验证备份的流式 COPY 能处理大表。幂等：运单号冲突时跳过。
+    """
+    admin = state["admin"]
+    cur = await admin.execute(
+        """
+        INSERT INTO waybills(waybill_no, site_code, weight_kg)
+        SELECT 'WB-BULK-' || g,
+               (ARRAY['SHA', 'BJ', 'GZ'])[1 + (g %% 3)],
+               round((1 + (g * 7 %% 500) / 10.0), 3)
+        FROM generate_series(1, %s) AS g
+        ON CONFLICT (waybill_no) DO NOTHING
+        """,
+        (count,),
+    )
+    total = await admin.execute("SELECT count(*) FROM waybills")
+    return {"inserted_requested": count, "command_rowcount": cur.rowcount,
+            "total_waybills": (await total.fetchone())[0]}

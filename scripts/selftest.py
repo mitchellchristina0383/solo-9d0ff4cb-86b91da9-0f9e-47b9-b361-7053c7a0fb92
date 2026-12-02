@@ -10,6 +10,12 @@ Verifies the behaviors required by the task:
    the same caliber reuse it (no re-PREPARE on a connection revisit).
 4. A failing query returns an error and the pool recovers the slot, so later
    queries still work.
+5. Recovery drill: snapshot + streamed backup of both tables, restore into a
+   temp database, per-site piece/weight and latest-caliber verification with
+   snapshot-vs-temp values on mismatch, stage-tagged failure injection, and
+   cleanup of the temp database/files on both success and failure.
+6. Publishing a caliber while the backup is reading does not change the
+   drill's single-snapshot baseline; report requests keep being served.
 
 The script is state-robust: it never hard-codes caliber version numbers or
 cumulative prepare counters, but takes baselines and compares relative to
@@ -295,6 +301,100 @@ def main() -> int:
           all(s == 200 for s, _ in rs), str([s for s, _ in rs]))
     check("pool still reports exactly 2 connections",
           pool_snapshot()["opened"] == 2)
+
+    # ------------------------------------------------------------- recovery drill
+    print("[7] 恢复演练：备份→临时库还原→逐站/口径核对→清理")
+    status, drill = call("POST", "/drills/recovery")
+    check("drill returns HTTP 200 with passed=true",
+          status == 200 and drill["passed"] is True, f"{status} {drill.get('error')}")
+    check("backup streamed both tables from one released snapshot",
+          drill["backup"]["snapshot_released"] is True
+          and set(drill["backup"]["tables"]) == {"waybills", "report_calibers"}
+          and drill["backup"]["streamed_chunk_bytes"] > 0,
+          str(drill.get("backup")))
+    check("restored row counts match backup row counts",
+          all(drill["restored_rows"][t] == drill["backup"]["tables"][t]["rows"]
+              for t in ("waybills", "report_calibers")),
+          str(drill.get("restored_rows")))
+    site_checks = {c["site_code"]: c for c in drill["checks"]["site_checks"]}
+    check("every site verified with snapshot and temp-db values",
+          all(c["passed"] and c["snapshot"] == c["temp_db"] and not c["differences"]
+              for c in site_checks.values()), str(site_checks))
+    check("latest caliber version/metric/label verified",
+          drill["checks"]["caliber_ok"] is True
+          and drill["checks"]["caliber_check"]["snapshot"]
+          == drill["checks"]["caliber_check"]["temp_db"],
+          str(drill["checks"]["caliber_check"]))
+    check("cleanup drops temp database and removes temp files",
+          drill["cleanup"]["temp_database_dropped"]
+          and drill["cleanup"]["temp_files_removed"]
+          and not drill["cleanup"]["errors"], str(drill["cleanup"]))
+
+    print("[8] 恢复演练-差异上报：篡改临时库后必须指出站点/口径及两边的值")
+    status, bad = call("POST", "/drills/recovery?tamper_temp=true")
+    bad_sites = [c for c in bad["checks"]["site_checks"] if not c["passed"]]
+    check("tampered drill finishes with passed=false",
+          status == 200 and bad["passed"] is False and bad["stage"] == "verify",
+          f"{status} {bad.get('error')}")
+    check("differences name the site and give snapshot vs temp-db values",
+          len(bad_sites) == 1
+          and all(diff["field"] in ("piece_count", "total_weight_kg")
+                  and diff["snapshot"] != diff["temp_db"]
+                  for diff in bad_sites[0]["differences"]),
+          str(bad_sites))
+    cal_diff = bad["checks"]["caliber_check"]["differences"]
+    check("caliber difference reports field and both values",
+          not bad["checks"]["caliber_ok"] and cal_diff
+          and all(d["snapshot"] != d["temp_db"] for d in cal_diff), str(cal_diff))
+    check("failed verification still cleans up",
+          bad["cleanup"]["temp_database_dropped"]
+          and bad["cleanup"]["temp_files_removed"], str(bad["cleanup"]))
+
+    print("[9] 恢复演练-故障注入：标明阶段，且成功失败都清理")
+    for stage in ("snapshot_backup", "temp_restore"):
+        status, failed = call("POST", f"/drills/recovery?fail_stage={stage}")
+        check(f"{stage} failure is reported with the failing stage",
+              status == 200 and failed["passed"] is False
+              and failed["stage"] == stage and failed["error"], str(failed.get("error")))
+        check(f"{stage} failure still drops temp db and files",
+              failed["cleanup"]["temp_database_dropped"]
+              and failed["cleanup"]["temp_files_removed"]
+              and not failed["cleanup"]["errors"], str(failed["cleanup"]))
+    status, invalid = call("POST", "/drills/recovery?fail_stage=bogus")
+    check("unknown fail_stage is rejected with 422", status == 422, str(invalid))
+
+    print("[10] 备份期间发布口径：快照仍取发布前版本，原库接单不受影响")
+    before = current_caliber()
+    # 备份窗口挂 2.5 秒，并在取数后注入失败，让基准随结果返回。
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(
+            call, "POST",
+            "/drills/recovery?fail_stage=snapshot_backup&backup_delay_ms=2500",
+            timeout=60,
+        )
+        time.sleep(1.0)
+        status, published = call("POST", "/calibers/publish", {})
+        check("caliber publish succeeds while backup is reading",
+              status == 200 and published["version"] == before["version"] + 1,
+              f"{status} {published}")
+        s_status, snap_drill = fut.result()
+    baseline_cal = snap_drill["baseline"]["caliber"]
+    check("snapshot baseline keeps the pre-publish caliber",
+          s_status == 200 and baseline_cal["version"] == before["version"]
+          and baseline_cal["metric"] == before["metric"],
+          f"baseline={baseline_cal} before={before}")
+    after = current_caliber()
+    check("live caliber advanced to the newly published version",
+          after["version"] == published["version"], str(after))
+    # 两条日报连接在演练后照常接单。
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        rs = list(ex.map(
+            lambda _: get("/reports/daily?site_code=SHA&delay_ms=300"), range(2)))
+    check("both report connections serve queries after the drill",
+          all(s == 200 for s, _ in rs), str([s for s, _ in rs]))
+    status, clean = call("POST", "/drills/recovery")
+    check("a follow-up drill passes against the new caliber",
+          status == 200 and clean["passed"] is True, str(clean.get("error")))
 
     print(f"\n== result: {PASS} passed, {FAIL} failed ==")
     return 1 if FAIL else 0
